@@ -45,7 +45,7 @@ model:
     global_attn_every_n_layers: 3
     local_attn_rotary_emb_base: 10000
     attention_probs_dropout_prob: 0
-  tokenizer_name: google/gemma-2-9b
+  tokenizer_name: jhu-clsp/mmBERT-base
   disable_train_metrics: true
   pretrained_model_name: bert-base-uncased
 loggers: {}
@@ -88,13 +88,14 @@ variables:
   count_padding_tokens: false
   device_train_microbatch_size: 48
 autoresume: true
-save_folder: /weka/projects/bvandur1/mmarone1/temp
-max_duration: 10_000_000tok
+save_folder: local_checkpoints/
+# load_path: local_checkpoints/ep0-ba17-rank0.pt
+max_duration: 100_000_000tok
 progress_bar: false
 train_loader:
   name: text
   dataset:
-    local: /projects/bvandur1/mmarone1/data-sample
+    local: /home/cmay14/data/mmbert-refresh-10b-raw-mds-v1
     split: train
     remote: null
     shuffle: true
@@ -112,15 +113,15 @@ train_loader:
   mask_token_id: 4
   sequence_packing: true
   batch_size_warmup_tokens: 0tok
-  batch_size_warmup_min_size: 48
+  batch_size_warmup_min_size: 32
 eval_interval: 99999999999999999999999999999999ba
 save_interval: 10_000_000_000tok
 log_to_console: true
 python_log_level: DEBUG
-console_log_interval: 25ba
+console_log_interval: 1ba
 reset_time: true # important! only run this once
 device_eval_batch_size: 36
 global_eval_batch_size: 1024
-global_train_batch_size: 4608
-device_train_microbatch_size: 48
+global_train_batch_size: 576
+device_train_microbatch_size: 32
 save_num_checkpoints_to_keep: 100000
