@@ -137,7 +137,7 @@ eval_loader:
   masking_seed: 0
   dataset:
     local: ${variables.data_local}
-    split: train
+    split: null
     remote: null
     streaming: false
     shuffle: false
