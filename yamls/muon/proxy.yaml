@@ -10,7 +10,7 @@
 # Any key can be overridden on the command line, e.g. optimizer.muon_lr=1.6e-3
 
 variables:
-  data_local: /projects/bvandur1/mmarone1/data-sample
+  data_local: /scratch/jhu/bvandur1/cmay14/mmbert-refresh-10b-raw-mds-v1
   tokenizer_name: google/gemma-2-9b
   max_seq_len: 1024
   mlm_probability: 0.25
