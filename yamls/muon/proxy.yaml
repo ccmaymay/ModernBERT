@@ -109,7 +109,7 @@ train_loader:
   name: text
   dataset:
     local: ${variables.data_local}
-    split: train
+    split: null
     remote: null
     streaming: false
     shuffle: true
