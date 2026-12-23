@@ -9,6 +9,7 @@ Goal: find out whether Muon, once its hyperparameters are tuned, beats the tuned
 |---|---|
 | `src/muon.py` | Muon optimizer. Muon updates the hidden 2D weight matrices (attention `Wqkv`/`Wo`, MLP `Wi`/`Wo`, `head.dense`). Everything else (embeddings / tied decoder, norms, biases) uses StableAdamW, through the same code as the baseline. Selected with `optimizer.name: muon`. |
 | `yamls/muon/proxy.yaml` | Proxy config: same model as `local-test.yaml`, 1B tokens, ~590K-token batches (~1,700 steps), warmup/stable/decay LR schedule, held-out eval every 10%. |
+| `scripts/muon/check_data.py` | CPU-only check of the data pipeline on the real dataset (format, holdout sizes, eval masks, loader speed). |
 | `scripts/muon/smoke.sbatch` | ~30 min check that everything works, plus a throughput measurement. |
 | `scripts/muon/submit.sh` | Submits one run to SLURM. |
 | `scripts/muon/sweep.sh` | Submits each phase of the sweep (below). |
@@ -36,10 +37,20 @@ If your cluster needs an account, `export ACCOUNT=...`.
 
 ## Steps
 
+**0. Data check** (CPU only, a minute or two; a login node is fine):
+```bash
+python scripts/muon/check_data.py
+```
+It prints whether the dataset is pretokenized or raw text (tokenized on the fly), the holdout sizes,
+tokens per sample, eval-mask checks, and how many tokens/s the train loader can supply. It exits
+non-zero if an eval check fails.
+
 **1. Smoke test** (1 GPU, about 30 min):
 ```bash
 sbatch --partition=h200 scripts/muon/smoke.sbatch
 ```
+Extra arguments are passed to every run as config overrides. Outside SLURM, run it with
+`bash scripts/muon/smoke.sbatch [overrides]`.
 Check the log in `logs/muon/muon-smoke-<jobid>.out` for:
 - `NoStreamingDataset ...: N samples total, using holdout part 'train'/'val'`: the dataset size.
 - `MuonStableAdamW parameter groups`: which parameters went to Muon and which to Adam.
@@ -103,5 +114,8 @@ usual way to report a speedup.
   runs are short. Optimizer rankings can change with batch size and run length, so check a promising
   result with a longer and/or larger-batch run before drawing conclusions.
 - **Keep comparisons like-for-like:** same GPU count and same config apart from the optimizer settings.
+- **GPU types.** The environment from `skipjack-install.sh` pins torch 2.3 (CUDA 12.1) and an x86_64
+  flash-attn wheel built for Ampere/Hopper. Use the h200 partition. Blackwell GPUs (b200, DGX Spark)
+  need a newer torch, flash-attn and Composer, which is a separate upgrade.
 - **DDP only.** Muon (like the existing grad-norm logging) assumes every GPU holds full gradients. It
   won't work with FSDP as written.

@@ -4,6 +4,9 @@
 #
 #   mkdir -p logs/muon && sbatch --partition=h200 scripts/muon/smoke.sbatch   (add --account=... if required)
 #
+# Extra arguments are passed to every run as config overrides. Outside SLURM, run it directly:
+#   bash scripts/muon/smoke.sbatch variables.data_local=/path/to/data global_train_batch_size=96
+#
 #SBATCH --job-name=muon-smoke
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -20,10 +23,12 @@ source "${VENV:-.venv}/bin/activate"
 export WANDB_MODE="${WANDB_MODE:-online}"
 export TOKENIZERS_PARALLELISM=false
 PORT=$((20000 + ${SLURM_JOB_ID:-$$} % 20000))
-ID=${SLURM_JOB_ID:-local}
+# Unique run names, so a rerun never autoresumes an earlier smoke test's checkpoints
+ID=${SLURM_JOB_ID:-local-$(date +%Y%m%d-%H%M%S)}
 CONFIG=yamls/muon/proxy.yaml
 COMMON=(eval_interval=20ba save_interval=20ba loggers.wandb.group=smoke)
 [[ -n "${SAVE_ROOT:-}" ]] && COMMON+=(variables.save_root="${SAVE_ROOT}")
+COMMON+=("$@")
 
 run() {
     echo "=== $(date) | $*"
