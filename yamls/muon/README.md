@@ -37,7 +37,8 @@ If your cluster needs an account, `export ACCOUNT=...`.
 
 ## Steps
 
-**0. Data check** (CPU only, a minute or two; a login node is fine):
+**0. Data check** (CPU only, a minute or two; a CPU node is fine, e.g. via
+`/apps/helpers/interact -n 2 -m 16G -p med -a bvandur1`):
 ```bash
 python scripts/muon/check_data.py
 ```

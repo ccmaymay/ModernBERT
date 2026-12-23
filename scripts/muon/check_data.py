@@ -6,7 +6,7 @@ Builds the train and eval loaders exactly as main.py does, then reports:
   - eval batches: masked fraction, no labels on padding, masks identical across loader rebuilds
   - train loader throughput (tokens/s), to compare with the GPU's training throughput
 
-Run it anywhere that has the data, the environment and access to the tokenizer (a login node is fine,
+Run it anywhere that has the data, the environment and access to the tokenizer (a CPU node is fine,
 it takes a minute or two):
 
     python scripts/muon/check_data.py                       # uses yamls/muon/proxy.yaml
