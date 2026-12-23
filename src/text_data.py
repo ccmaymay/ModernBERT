@@ -14,6 +14,7 @@ import math
 import os
 import sys
 import json
+from functools import partial
 from itertools import islice
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Union
 
@@ -35,7 +36,7 @@ from transformers.tokenization_utils_base import BatchEncoding
 # Add src folder root to path to allow us to use relative imports regardless of what directory the script is run from
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
 
-from src.sequence_packer import BufferedIterable, GreedyBestFitSequencePacker
+from src.sequence_packer import BufferedIterable, GreedyBestFitSequencePacker, SequencePacker
 
 Tokenizer = Union[PreTrainedTokenizer, PreTrainedTokenizerFast]
 
@@ -352,7 +353,90 @@ def build_no_streaming_dataset(
         split=cfg.dataset.get("split", None),
         max_seq_len=cfg.dataset.max_seq_len,
         pad_sequences=pad_sequences,
+        holdout_samples=cfg.dataset.get("holdout_samples", None),
+        holdout_block_size=cfg.dataset.get("holdout_block_size", 1),
+        holdout_part=cfg.dataset.get("holdout_part", None),
     )
+
+
+class HoldoutIndexMap:
+    """Maps indices of a train/val part onto raw dataset indices, without materializing index arrays.
+
+    The raw index range [0, n) is cut into `num_blocks = ceil(holdout_samples / block_size)` equal
+    periods (plus a remainder at the end). The last `block_size` samples of each period are held out
+    ("val"); all other samples, including the remainder, are "train".
+    """
+
+    def __init__(self, n: int, holdout_samples: int, block_size: int, part: Optional[str]):
+        if part not in ("train", "val"):
+            raise ValueError(f"holdout_part must be 'train' or 'val', got {part!r}")
+        if holdout_samples <= 0 or block_size <= 0:
+            raise ValueError("holdout_samples and holdout_block_size must be positive")
+        self.n, self.block_size, self.part = n, block_size, part
+        self.num_blocks = math.ceil(holdout_samples / block_size)
+        self.period = n // self.num_blocks
+        if self.period < 2 * block_size:
+            raise ValueError(f"Dataset with {n} samples is too small to hold out {holdout_samples} samples")
+        self.num_val = self.num_blocks * block_size
+        self.train_per_period = self.period - block_size
+
+    def __len__(self) -> int:
+        return self.num_val if self.part == "val" else self.n - self.num_val
+
+    def raw_index(self, index: int) -> int:
+        index = int(index)
+        if not 0 <= index < len(self):
+            raise IndexError(f"Index {index} out of range for holdout part '{self.part}' of size {len(self)}")
+        if self.part == "val":
+            p, r = divmod(index, self.block_size)
+            return p * self.period + self.train_per_period + r
+        if index < self.num_blocks * self.train_per_period:
+            p, r = divmod(index, self.train_per_period)
+            return p * self.period + r
+        return self.num_blocks * self.period + (index - self.num_blocks * self.train_per_period)
+
+
+class FixedMaskMLMDataset(Dataset):
+    """Wraps a pretokenized dataset and applies MLM masking that is fixed per sample.
+
+    The mask for sample i depends only on (seed, i), using the same 80/10/10 masking as the training
+    sequence packer. Used for evaluation, so every run is scored on exactly the same masked tokens
+    (lower-noise comparisons between runs) regardless of dataloader workers or RNG state.
+    """
+
+    def __init__(self, dataset: Dataset, mlm_probability: float, mask_token_id: int, pad_token_id: int, seed: int = 0):
+        self.dataset = dataset
+        self.mlm_probability = mlm_probability
+        self.mask_token_id = mask_token_id
+        self.pad_token_id = pad_token_id
+        self.seed = seed
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
+        sample = self.dataset[index]
+        input_ids = np.asarray(sample["input_ids"], dtype=np.int64)
+        if "attention_mask" in sample:
+            input_ids = input_ids[np.asarray(sample["attention_mask"]).astype(bool)]
+        rng = np.random.default_rng([self.seed, int(index)])
+        masked, labels = SequencePacker.mlm_masking(
+            input_ids, self.mlm_probability, self.mask_token_id, self.pad_token_id, -100, rng
+        )
+        return {"input_ids": masked, "labels": labels}
+
+
+def pad_mlm_collate(examples: List[Dict[str, np.ndarray]], pad_token_id: int) -> Dict[str, torch.Tensor]:
+    max_len = max(len(ex["input_ids"]) for ex in examples)
+    input_ids = torch.full((len(examples), max_len), pad_token_id, dtype=torch.long)
+    labels = torch.full((len(examples), max_len), -100, dtype=torch.long)
+    attention_mask = torch.zeros((len(examples), max_len), dtype=torch.long)
+    for i, ex in enumerate(examples):
+        n = len(ex["input_ids"])
+        input_ids[i, :n] = torch.from_numpy(ex["input_ids"])
+        labels[i, :n] = torch.from_numpy(ex["labels"])
+        attention_mask[i, :n] = 1
+    return {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
 
 
 def build_text_dataloader(
@@ -419,6 +503,30 @@ def build_text_dataloader(
             world_size=dist.get_world_size(),
         )
         return BufferedIterable(sequence_packer, buffer_size=cfg.get("packing_prefetch_factor", 5))
+    elif cfg.get("fixed_masking", False):
+        # Deterministic per-sample masking (intended for eval loaders); see FixedMaskMLMDataset
+        assert not cfg.dataset.get("streaming", True), "fixed_masking requires streaming: false"
+        assert mlm_probability is not None, "fixed_masking requires dataset.mlm_probability"
+        pad_token_id = cfg.get("pad_token_id", tokenizer.pad_token_id)
+        dataset = FixedMaskMLMDataset(
+            dataset,
+            mlm_probability=mlm_probability,
+            mask_token_id=cfg.get("mask_token_id", tokenizer.mask_token_id),
+            pad_token_id=pad_token_id,
+            seed=cfg.get("masking_seed", 0),
+        )
+        return DataLoader(
+            dataset,
+            collate_fn=partial(pad_mlm_collate, pad_token_id=pad_token_id),
+            batch_size=device_batch_size,
+            drop_last=cfg.drop_last,
+            num_workers=cfg.num_workers,
+            pin_memory=cfg.get("pin_memory", True),
+            prefetch_factor=cfg.get("prefetch_factor", 2) if cfg.num_workers > 0 else None,
+            persistent_workers=cfg.get("persistent_workers", True) if cfg.num_workers > 0 else False,
+            timeout=cfg.get("timeout", 0),
+            sampler=sampler,
+        )
     else:
         collate_fn = transformers.DataCollatorForLanguageModeling(
             tokenizer=dataset.tokenizer, mlm=mlm_probability is not None, mlm_probability=mlm_probability
@@ -460,7 +568,17 @@ class NoStreamingDataset(Dataset):
         max_seq_len: int,
         tokenizer: Optional[Tokenizer] = None,
         pad_sequences: bool = True,
+        holdout_samples: Optional[int] = None,
+        holdout_block_size: int = 1,
+        holdout_part: Optional[str] = None,
     ) -> None:
+        """
+        Holdout (optional): carve a held-out validation set out of this split without copying data.
+        `holdout_samples` samples are held out, as contiguous blocks of `holdout_block_size` samples
+        spaced evenly across the whole dataset (so the held-out set covers every shard / source).
+        `holdout_part="val"` gives only the held-out samples; `holdout_part="train"` gives everything
+        else. Use identical holdout settings for the train and eval loaders.
+        """
         super().__init__()
         if split is not None:
             split_path = os.path.join(local, split)
@@ -481,6 +599,14 @@ class NoStreamingDataset(Dataset):
         self.max_seq_len = max_seq_len
         self.tokenizer = tokenizer
         self.pad_sequences = pad_sequences
+        self.holdout = None
+        if holdout_samples is not None:
+            self.holdout = HoldoutIndexMap(int(self.len), int(holdout_samples), int(holdout_block_size), holdout_part)
+            print(
+                f"NoStreamingDataset {split_path}: {self.len} samples total, using holdout part "
+                f"'{holdout_part}' with {len(self.holdout)} samples"
+            )
+            self.len = len(self.holdout)
 
     def _tokenize(self, text_sample):
         assert self.tokenizer is not None, "Tokenizer required if data is not pretokenized"
@@ -496,6 +622,8 @@ class NoStreamingDataset(Dataset):
         )
 
     def __getitem__(self, index: int):
+        if self.holdout is not None:
+            index = self.holdout.raw_index(index)
         shard_id, shard_sample_id = self.spanner[index]
         shard = self.shards[shard_id]
         sample = shard[shard_sample_id]

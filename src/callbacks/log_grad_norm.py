@@ -33,9 +33,10 @@ class LogGradNorm(Callback):
     def epoch_start(self, state: State, logger: Logger):
         if state.fsdp_enabled and dist.get_world_size() > 0 and self.log_optimizer_metrics:
             raise ValueError("Logging grad_norms is currently incompatible with FSDP.")
-        if not isinstance(state.optimizers[0], StableAdamW):
+        # The internal StableAdamW and MuonStableAdamW (src/muon.py) both precompute `grad_norms`
+        if not hasattr(state.optimizers[0], "grad_norms"):
             self.log_optimizer_metrics = False
-            log.warn("Disabling `LogGradNorm` as it requires the internal `StableAdamW` optimizer")
+            log.warn("Disabling `LogGradNorm` as it requires an optimizer that precomputes `grad_norms`")
 
     def batch_end(self, state: State, logger: Logger):
         if state.timestamp.batch.value % self.batch_log_interval != 0 or not self.log_optimizer_metrics:

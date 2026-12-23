@@ -1,0 +1,185 @@
+# Proxy config for optimizer comparisons (StableAdamW baseline vs. Muon). See yamls/muon/README.md.
+#
+# Same model as local-test.yaml, but sized for short, cheap, comparable runs:
+#   - 1B tokens at ~590K tokens/step (576 x 1024) => ~1,700 optimizer steps
+#   - warmup (10%) / stable / linear decay (last 20%) schedule, so every run ends fully decayed
+#   - held-out eval set (8192 samples carved out of the training data, fixed masks), eval every 10%
+#
+# Baseline: composer main.py yamls/muon/proxy.yaml run_name=<name>
+# Muon:     composer main.py yamls/muon/proxy.yaml run_name=<name> optimizer.name=muon
+# Any key can be overridden on the command line, e.g. optimizer.muon_lr=1.6e-3
+
+variables:
+  data_local: /projects/bvandur1/mmarone1/data-sample
+  tokenizer_name: google/gemma-2-9b
+  max_seq_len: 1024
+  mlm_probability: 0.25
+  # Held-out eval set: these samples are removed from training (same settings in both loaders!)
+  holdout_samples: 8192
+  holdout_block_size: 64
+  save_root: checkpoints/muon
+
+run_name: ??? # required: pass run_name=<name> on the command line
+seed: 21
+
+model:
+  name: flex_bert
+  tokenizer_name: ${variables.tokenizer_name}
+  disable_train_metrics: true
+  pretrained_model_name: bert-base-uncased
+  model_config:
+    padding: unpadded
+    mlp_layer: glu
+    bert_layer: prenorm
+    embed_norm: true
+    final_norm: true
+    hidden_act: gelu
+    vocab_size: 256000
+    hidden_size: 768
+    init_method: full_megatron
+    loss_kwargs:
+      reduction: mean
+    mlp_in_bias: false
+    norm_kwargs:
+      eps: 1.0e-05
+      bias: false
+    mlp_out_bias: false
+    attn_out_bias: false
+    attn_qkv_bias: false
+    compile_model: true
+    head_pred_act: gelu
+    loss_function: fa_cross_entropy
+    normalization: layernorm
+    rotary_emb_dim: null
+    sliding_window: 128
+    attention_layer: rope
+    embedding_layer: sans_pos
+    rotary_emb_base: 10000
+    mlp_dropout_prob: 0
+    unpad_embeddings: true
+    intermediate_size: 1152
+    masked_prediction: true
+    num_hidden_layers: 22
+    embed_dropout_prob: 0
+    skip_first_prenorm: true
+    activation_function: gelu
+    num_attention_heads: 12
+    attn_out_dropout_prob: 0.1
+    rotary_emb_scale_base: null
+    rotary_emb_interleaved: false
+    allow_embedding_resizing: true
+    global_attn_every_n_layers: 3
+    local_attn_rotary_emb_base: 10000
+    attention_probs_dropout_prob: 0
+
+optimizer:
+  name: decoupled_stableadamw # baseline; use `muon` for Muon
+  # Shared settings. For Muon these apply to the params Muon doesn't handle (embeddings, norms, biases).
+  lr: 8.0e-04
+  betas:
+    - 0.9
+    - 0.95
+  eps: 1.0e-08
+  weight_decay: 8.0e-05 # fully decoupled: per-step decay at peak LR, independent of the LR value
+  filter_bias_norm_wd: true
+  log_grad_norm: true
+  # Muon-only settings (ignored unless name=muon). Applied to attention Wqkv/Wo, MLP Wi/Wo, head.dense.
+  muon_lr: 8.0e-04 # with match_adamw scaling, AdamW-like LRs are the right ballpark
+  muon_weight_decay: 8.0e-05
+  muon_momentum: 0.95
+  muon_nesterov: true
+  muon_ns_steps: 5
+  muon_update_scale: match_adamw # or `spectral` (Keller Jordan's scaling; needs lr ~0.02)
+  muon_split_qkv: false # orthogonalize Q, K, V separately instead of the fused Wqkv
+  muon_split_glu: false # orthogonalize GLU input and gate separately instead of the fused Wi
+
+scheduler:
+  name: warmup_stable_decay
+  t_warmup: 0.1dur
+  t_decay: 0.2dur
+  alpha_f: 0.02
+
+precision: amp_bf16
+max_duration: 1_000_000_000tok
+global_train_batch_size: 576 # 576 x 1024 tokens ~= 590K tokens/step; divisible by 48/36/32/24/16
+device_train_microbatch_size: 48 # lower (must divide 576 / num_gpus) if you run out of GPU memory
+count_padding_tokens: false
+
+train_loader:
+  name: text
+  dataset:
+    local: ${variables.data_local}
+    split: train
+    remote: null
+    streaming: false
+    shuffle: true
+    shuffle_seed: 21
+    max_seq_len: ${variables.max_seq_len}
+    tokenizer_name: ${variables.tokenizer_name}
+    mlm_probability: ${variables.mlm_probability}
+    holdout_samples: ${variables.holdout_samples}
+    holdout_block_size: ${variables.holdout_block_size}
+    holdout_part: train
+  drop_last: true
+  num_workers: 6
+  bos_token_id: 2
+  eos_token_id: 1
+  pad_token_id: 0
+  sep_token_id: 1
+  mask_token_id: 4
+  sequence_packing: true
+  batch_size_warmup_tokens: 0tok
+  batch_size_warmup_min_size: ${device_train_microbatch_size}
+
+eval_loader:
+  name: text
+  fixed_masking: true # same masked tokens for every run and every eval
+  masking_seed: 0
+  dataset:
+    local: ${variables.data_local}
+    split: train
+    remote: null
+    streaming: false
+    shuffle: false
+    max_seq_len: ${variables.max_seq_len}
+    tokenizer_name: ${variables.tokenizer_name}
+    mlm_probability: ${variables.mlm_probability}
+    holdout_samples: ${variables.holdout_samples}
+    holdout_block_size: ${variables.holdout_block_size}
+    holdout_part: val
+  drop_last: false
+  num_workers: 2
+  pad_token_id: 0
+  mask_token_id: 4
+
+eval_interval: 0.1dur # also always evaluates at the end of training
+eval_subset_num_batches: -1 # evaluate on the full held-out set
+device_eval_batch_size: 32
+
+callbacks:
+  lr_monitor: {}
+  scheduled_gc: {}
+  log_grad_norm:
+    batch_log_interval: 25
+  speed_monitor:
+    window_size: 50
+  runtime_estimator: {}
+  memory_monitor: {}
+  packing_efficiency:
+    log_interval: 100
+
+loggers:
+  wandb:
+    project: modernbert-muon
+
+progress_bar: false
+log_to_console: true
+console_log_interval: 25ba
+python_log_level: INFO
+
+# Checkpoints let preempted / timed-out jobs resume (autoresume); only the latest one is kept.
+autoresume: true
+reset_time: false
+save_folder: ${variables.save_root}/{run_name}
+save_interval: 0.25dur
+save_num_checkpoints_to_keep: 1

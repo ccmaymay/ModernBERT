@@ -221,6 +221,11 @@ def build_scheduler(cfg):
 
 
 def build_optimizer(cfg, model):
+    if cfg.name == "muon":
+        from src.muon import build_muon_optimizer
+
+        return build_muon_optimizer(model, cfg)
+
     if cfg.get("filter_bias_norm_wd", False):
         params = param_groups_weight_decay(model, weight_decay=cfg.weight_decay)
     else:
@@ -267,6 +272,16 @@ def build_optimizer(cfg, model):
         )
     else:
         raise ValueError(f"Not sure how to build optimizer: {cfg.name}")
+
+
+def _config_lr_wd_for_group(optimizer_cfg, param_group) -> tuple[float, float]:
+    """The (lr, weight_decay) the optimizer config specifies for a param group."""
+    if param_group.get("use_muon", False):
+        return (
+            optimizer_cfg.get("muon_lr", optimizer_cfg.lr),
+            optimizer_cfg.get("muon_weight_decay", optimizer_cfg.weight_decay),
+        )
+    return optimizer_cfg.lr, optimizer_cfg.weight_decay
 
 
 def get_num_tokens_in_batch_unpadded(batch: dict):
@@ -450,6 +465,8 @@ def main(cfg: DictConfig, return_trainer: bool = False, do_train: bool = True) -
 
     algorithms = [build_algorithm(name, algorithm_cfg) for name, algorithm_cfg in cfg.get("algorithms", {}).items()]
 
+    if om.is_missing(cfg, "run_name"):  # `run_name: ???` in the yaml
+        raise ValueError("This config requires a unique run_name; pass run_name=<name> on the command line.")
     if cfg.get("run_name") is None:
         cfg.run_name = os.environ.get("COMPOSER_RUN_NAME", "bert")
 
@@ -505,26 +522,31 @@ def main(cfg: DictConfig, return_trainer: bool = False, do_train: bool = True) -
         # the learning rate and weight deacy. It's only been tested with the warmup_stable_decay scheduler
         if cfg.get("restart_override", False):
             print("Overriding checkpoint's scheduler & optimizer LR & WD, and train microbatch size with config options")  # fmt: skip
+            param_groups = trainer.state.optimizers[0].param_groups
+            # Muon param groups have their own LR / weight decay (optimizer.muon_lr / muon_weight_decay)
+            new_lrs = [_config_lr_wd_for_group(cfg.optimizer, g)[0] for g in param_groups]
+            new_wds = [_config_lr_wd_for_group(cfg.optimizer, g)[1] for g in param_groups]
             if cfg.scheduler.name not in ["constant_with_warmup", "warmup_stable_decay"]:
                 print("Rescaling current step LR by ratio of new LR to old LR. This may require scaling the scheduler's alpha_f")  # fmt: skip
-                for param_group in trainer.state.optimizers[0].param_groups:
-                    lr_ratio = cfg.optimizer.lr / param_group["lr"]
-                    param_group["lr"] = cfg.optimizer.lr
-                    param_group["weight_decay"] = cfg.optimizer.weight_decay if param_group["weight_decay"] > 0 else 0.0
+                lr_ratios = []
+                for param_group, new_lr, new_wd in zip(param_groups, new_lrs, new_wds):
+                    lr_ratios.append(new_lr / param_group["lr"])
+                    param_group["lr"] = new_lr
+                    param_group["weight_decay"] = new_wd if param_group["weight_decay"] > 0 else 0.0
                 for scheduler in trainer.state.schedulers:
                     for i in range(len(scheduler.base_lrs)):
-                        scheduler.base_lrs[i] *= lr_ratio
+                        scheduler.base_lrs[i] *= lr_ratios[i]
                     for i in range(len(scheduler._last_lr)):
-                        scheduler._last_lr[i] *= lr_ratio
+                        scheduler._last_lr[i] *= lr_ratios[i]
             else:
-                for param_group in trainer.state.optimizers[0].param_groups:
-                    param_group["lr"] = cfg.optimizer.lr
-                    param_group["weight_decay"] = cfg.optimizer.weight_decay if param_group["weight_decay"] > 0 else 0.0
+                for param_group, new_lr, new_wd in zip(param_groups, new_lrs, new_wds):
+                    param_group["lr"] = new_lr
+                    param_group["weight_decay"] = new_wd if param_group["weight_decay"] > 0 else 0.0
                 for scheduler in trainer.state.schedulers:
                     for i in range(len(scheduler.base_lrs)):
-                        scheduler.base_lrs[i] = cfg.optimizer.lr
+                        scheduler.base_lrs[i] = new_lrs[i]
                     for i in range(len(scheduler._last_lr)):
-                        scheduler._last_lr[i] = cfg.optimizer.lr
+                        scheduler._last_lr[i] = new_lrs[i]
             trainer.fit(
                 device_train_microbatch_size=cfg.get("device_train_microbatch_size", "auto"),
                 reset_time=cfg.get("reset_time", False),
